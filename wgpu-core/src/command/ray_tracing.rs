@@ -23,7 +23,7 @@ use crate::{
         ArcTlasPackage, BlasBuildEntry, BlasGeometries, BuildAccelerationStructureError,
         OwnedBlasBuildEntry, OwnedTlasPackage,
     },
-    resource::{Blas, BlasCompactState, Labeled, StagingBuffer, Tlas, Trackable},
+    resource::{Blas, BlasCompactState, Labeled, ParentDevice, StagingBuffer, Tlas, Trackable},
     scratch::ScratchBuffer,
     snatch::SnatchGuard,
     track::TrackerIndex,
@@ -69,12 +69,14 @@ impl super::CommandEncoder {
                 for blas in blases {
                     let blas = blas.clone();
                     blas.check_is_valid()?;
+                    blas.same_device(device)?;
                     build_command.blas_s_built.push(blas);
                 }
 
                 for tlas in tlases {
                     let tlas = tlas.clone();
                     tlas.check_is_valid()?;
+                    tlas.same_device(device)?;
                     build_command.tlas_s_built.push(TlasBuild {
                         tlas,
                         dependencies: Vec::new(),
@@ -224,6 +226,7 @@ pub(crate) fn build_acceleration_structures(
     for package in tlases.iter_mut() {
         profiling::scope!("tlas validation");
         let tlas = &package.tlas;
+        tlas.same_device(state.device)?;
         state.tracker.tlas_s.insert_single(tlas.clone());
 
         let scratch_buffer_offset = scratch_buffer_tlas_size;
@@ -270,6 +273,8 @@ pub(crate) fn build_acceleration_structures(
             }
 
             let blas = instance.blas;
+            // `seen_dependencies` is keyed by `TrackerIndex`, which is only unique per device.
+            blas.same_device(state.device)?;
             let is_new_dependency = seen_dependencies.insert(blas.tracker_index());
 
             if is_new_dependency {
@@ -710,6 +715,7 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
 ) -> Result<(), BuildAccelerationStructureError> {
     for entry in blas_iter {
         let blas = &entry.blas;
+        blas.same_device(state.device)?;
         state.tracker.blas_s.insert_single(blas.clone());
 
         build_command.blas_s_built.push(blas.clone());
@@ -823,6 +829,7 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                             blas.error_ident(),
                         ));
                     }
+                    mesh.vertex_buffer.same_device(state.device)?;
                     let vertex_buffer = mesh.vertex_buffer.clone();
                     let vertex_pending = state.tracker.buffers.set_single(
                         &vertex_buffer,
@@ -873,6 +880,7 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                                 index_buffer.error_ident(),
                             ));
                         }
+                        index_buffer.same_device(state.device)?;
                         let index_pending = state.tracker.buffers.set_single(
                             index_buffer,
                             BufferUses::BOTTOM_LEVEL_ACCELERATION_STRUCTURE_INPUT,
@@ -955,6 +963,7 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                                 transform_buffer.error_ident(),
                             ));
                         }
+                        transform_buffer.same_device(state.device)?;
                         let transform_pending = state.tracker.buffers.set_single(
                             transform_buffer,
                             BufferUses::BOTTOM_LEVEL_ACCELERATION_STRUCTURE_INPUT,
@@ -1113,6 +1122,7 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                         ));
                     }
 
+                    aabb.aabb_buffer.same_device(state.device)?;
                     let aabb_buffer = aabb.aabb_buffer.clone();
                     let aabb_pending = state.tracker.buffers.set_single(
                         &aabb_buffer,

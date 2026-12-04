@@ -26,6 +26,8 @@ pub fn all_tests(tests: &mut Vec<GpuTestInitializer>) {
         TOO_SMALL_STRIDE_BUILD,
         BLAS_FIRST_VERTEX,
         INVALID_INSTANCE_FLAGS,
+        CROSS_DEVICE_TLAS_INSTANCE,
+        CROSS_DEVICE_BLAS_BUILD,
     ]);
 }
 
@@ -933,6 +935,114 @@ fn invalid_instance_flags(ctx: TestingContext) {
             | wgpu::AccelerationStructureInstanceFlags::FORCE_OPAQUE;
 
     encoder.build_acceleration_structures([&as_ctx.blas_build_entry()], [&as_ctx.tlas]);
+
+    fail(&ctx.device, || ctx.queue.submit([encoder.finish()]), None);
+}
+
+fn second_device(ctx: &TestingContext) -> Device {
+    pollster::block_on(ctx.adapter.request_device(&DeviceDescriptor {
+        required_features: ctx.device.features(),
+        required_limits: ctx.device.limits(),
+        experimental_features: unsafe { ExperimentalFeatures::enabled() },
+        ..Default::default()
+    }))
+    .unwrap()
+    .0
+}
+
+#[apply(gpu_test!)]
+static CROSS_DEVICE_TLAS_INSTANCE: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(
+        TestParameters::default()
+            .test_features_limits()
+            .limits(acceleration_structure_limits())
+            .features(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+            .enable_noop(),
+    )
+    .run_sync(cross_device_tlas_instance);
+
+// A TLAS instance must not reference a BLAS created on another device.
+fn cross_device_tlas_instance(ctx: TestingContext) {
+    let as_ctx = super::AsBuildContext::new(
+        &ctx,
+        AccelerationStructureFlags::empty(),
+        AccelerationStructureFlags::empty(),
+    );
+
+    let device2 = second_device(&ctx);
+    let other_blas = device2.create_blas(
+        &CreateBlasDescriptor {
+            label: Some("other device BLAS"),
+            flags: AccelerationStructureFlags::PREFER_FAST_TRACE,
+            update_mode: AccelerationStructureUpdateMode::Build,
+        },
+        BlasGeometrySizeDescriptors::Triangles {
+            descriptors: vec![as_ctx.blas_size.clone()],
+        },
+    );
+
+    let mut tlas = ctx.device.create_tlas(&CreateTlasDescriptor {
+        label: Some("TLAS"),
+        max_instances: 2,
+        flags: AccelerationStructureFlags::PREFER_FAST_TRACE,
+        update_mode: AccelerationStructureUpdateMode::Build,
+    });
+    tlas[0] = Some(TlasInstance::from_blas_untransformed(&as_ctx.blas));
+    tlas[1] = Some(TlasInstance::from_blas_untransformed(&other_blas));
+
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&CommandEncoderDescriptor::default());
+    encoder.build_acceleration_structures([&as_ctx.blas_build_entry()], [&tlas]);
+
+    fail(&ctx.device, || ctx.queue.submit([encoder.finish()]), None);
+}
+
+#[apply(gpu_test!)]
+static CROSS_DEVICE_BLAS_BUILD: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(
+        TestParameters::default()
+            .test_features_limits()
+            .limits(acceleration_structure_limits())
+            .features(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+            .enable_noop(),
+    )
+    .run_sync(cross_device_blas_build);
+
+// A BLAS build must not read a vertex buffer created on another device.
+fn cross_device_blas_build(ctx: TestingContext) {
+    let as_ctx = super::AsBuildContext::new(
+        &ctx,
+        AccelerationStructureFlags::empty(),
+        AccelerationStructureFlags::empty(),
+    );
+
+    let device2 = second_device(&ctx);
+    let other_vertices = device2.create_buffer_init(&BufferInitDescriptor {
+        label: Some("other device vertices"),
+        contents: bytemuck::cast_slice(&[[0.0f32; 3]; 3]),
+        usage: BufferUsages::BLAS_INPUT,
+    });
+
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&CommandEncoderDescriptor::default());
+    encoder.build_acceleration_structures(
+        [&BlasBuildEntry {
+            blas: &as_ctx.blas,
+            geometry: BlasGeometries::TriangleGeometries(vec![BlasTriangleGeometry {
+                size: &as_ctx.blas_size,
+                vertex_buffer: &other_vertices,
+                first_vertex: 0,
+                vertex_stride: size_of::<[f32; 3]>() as BufferAddress,
+                index_buffer: None,
+                first_index: None,
+                transform_buffer: None,
+                transform_buffer_offset: None,
+            }]),
+        }],
+        [],
+    );
 
     fail(&ctx.device, || ctx.queue.submit([encoder.finish()]), None);
 }
