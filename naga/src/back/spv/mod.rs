@@ -961,6 +961,12 @@ pub struct Writer {
     cached_constants: crate::FastHashMap<CachedConstant, Word>,
     global_variables: HandleVec<crate::GlobalVariable, GlobalVariable>,
     std140_compat_uniform_types: crate::FastHashMap<Handle<crate::Type>, Std140CompatTypeInfo>,
+    /// Types that may be laid out in host-shareable memory, i.e. reachable from a
+    /// `Uniform`, `Storage` or `Immediate` global. Only these get explicit layout
+    /// decorations (`Offset`, `ArrayStride`, `MatrixStride`): Vulkan forbids them on
+    /// types used by `Workgroup` variables, and on `Function`/`Private` variables
+    /// from SPIR-V 1.5 on (VUID-StandaloneSpirv-None-10684).
+    explicit_layout_types: crate::FastHashSet<Handle<crate::Type>>,
     fake_missing_bindings: bool,
     binding_map: BindingMap,
 
