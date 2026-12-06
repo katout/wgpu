@@ -68,8 +68,67 @@ fn has_layout(module: &Module, type_id: u32) -> bool {
     }
 }
 
-/// Layout status of the pointee type of every variable in `class`.
-fn variable_layouts(module: &Module, class: StorageClass) -> Vec<bool> {
+fn find_type(module: &Module, type_id: u32) -> &rspirv::dr::Instruction {
+    module
+        .types_global_values
+        .iter()
+        .find(|inst| inst.result_id == Some(type_id))
+        .unwrap()
+}
+
+/// Does `target` (or member `member` of it) carry `decoration`?
+fn decorated(module: &Module, target: u32, member: Option<u32>, decoration: Decoration) -> bool {
+    module
+        .annotations
+        .iter()
+        .any(|inst| match (inst.class.opcode, member) {
+            (Op::Decorate, None) => {
+                inst.operands[0] == Operand::IdRef(target)
+                    && inst.operands[1] == Operand::Decoration(decoration)
+            }
+            (Op::MemberDecorate, Some(index)) => {
+                inst.operands[0] == Operand::IdRef(target)
+                    && inst.operands[1] == Operand::LiteralBit32(index)
+                    && inst.operands[2] == Operand::Decoration(decoration)
+            }
+            _ => false,
+        })
+}
+
+/// Is `type_id` completely laid out: every array (at any depth) has `ArrayStride`,
+/// every struct member has `Offset`, and every matrix member has `MatrixStride`?
+fn fully_laid_out(module: &Module, type_id: u32) -> bool {
+    let ty = find_type(module, type_id);
+    match ty.class.opcode {
+        Op::TypeArray | Op::TypeRuntimeArray => {
+            decorated(module, type_id, None, Decoration::ArrayStride)
+                && fully_laid_out(module, ty.operands[0].unwrap_id_ref())
+        }
+        Op::TypeStruct => ty.operands.iter().enumerate().all(|(index, member)| {
+            let index = index as u32;
+            let member_id = member.unwrap_id_ref();
+            let mut element = find_type(module, member_id);
+            while matches!(element.class.opcode, Op::TypeArray | Op::TypeRuntimeArray) {
+                element = find_type(module, element.operands[0].unwrap_id_ref());
+            }
+            decorated(module, type_id, Some(index), Decoration::Offset)
+                && (element.class.opcode != Op::TypeMatrix
+                    || decorated(module, type_id, Some(index), Decoration::MatrixStride))
+                && fully_laid_out(module, member_id)
+        }),
+        _ => true,
+    }
+}
+
+/// Is the pointee type of every variable in `class` fully laid out?
+fn buffer_layouts(module: &Module, class: StorageClass) -> Vec<bool> {
+    variables(module, class)
+        .map(|pointee| fully_laid_out(module, pointee))
+        .collect()
+}
+
+/// Pointee types of every variable in `class`.
+fn variables(module: &Module, class: StorageClass) -> impl Iterator<Item = u32> + '_ {
     let globals = module.types_global_values.iter();
     let locals = module
         .functions
@@ -78,18 +137,16 @@ fn variable_layouts(module: &Module, class: StorageClass) -> Vec<bool> {
         .flat_map(|block| block.instructions.iter());
     globals
         .chain(locals)
-        .filter(|inst| {
+        .filter(move |inst| {
             inst.class.opcode == Op::Variable && inst.operands[0] == Operand::StorageClass(class)
         })
-        .map(|var| {
-            let pointer_id = var.result_type.unwrap();
-            let pointer = module
-                .types_global_values
-                .iter()
-                .find(|inst| inst.result_id == Some(pointer_id))
-                .unwrap();
-            has_layout(module, pointer.operands[1].unwrap_id_ref())
-        })
+        .map(|var| find_type(module, var.result_type.unwrap()).operands[1].unwrap_id_ref())
+}
+
+/// Does the pointee type of every variable in `class` carry any layout decoration?
+fn variable_layouts(module: &Module, class: StorageClass) -> Vec<bool> {
+    variables(module, class)
+        .map(|pointee| has_layout(module, pointee))
         .collect()
 }
 
@@ -113,10 +170,7 @@ fn local_and_workgroup_types_have_no_layout() {
         }
         ",
     );
-    assert_eq!(
-        variable_layouts(&module, StorageClass::StorageBuffer),
-        [true]
-    );
+    assert_eq!(buffer_layouts(&module, StorageClass::StorageBuffer), [true]);
     assert_eq!(variable_layouts(&module, StorageClass::Workgroup), [false]);
     assert_eq!(variable_layouts(&module, StorageClass::Private), [false]);
     assert_eq!(
@@ -142,9 +196,34 @@ fn type_shared_with_buffer_keeps_layout() {
         }
         ",
     );
-    assert_eq!(
-        variable_layouts(&module, StorageClass::StorageBuffer),
-        [true]
-    );
+    assert_eq!(buffer_layouts(&module, StorageClass::StorageBuffer), [true]);
     assert_eq!(variable_layouts(&module, StorageClass::Function), [true]);
+}
+
+#[test]
+fn uniform_and_immediate_types_are_fully_laid_out() {
+    // The same struct shape used by a `Function` variable must stay undecorated
+    // while the `Uniform` and `PushConstant` copies keep every decoration.
+    let module = compile(
+        "
+        struct Inner { m: mat3x3<f32>, v: array<vec4<f32>, 2> }
+        struct Params { inner: Inner, list: array<Inner, 2>, scale: f32 }
+        struct Small { m: mat2x2<f32>, tint: vec4<f32>, steps: array<vec4<u32>, 2> }
+        @group(0) @binding(0) var<uniform> params: Params;
+        var<immediate> small: Small;
+        @group(0) @binding(1) var<storage, read_write> out: array<f32>;
+
+        @compute @workgroup_size(1)
+        fn main() {
+            var local = array(vec4(1.0), vec4(2.0), vec4(3.0));
+            let k = u32(params.scale) % 2u;
+            out[0] = params.list[k].v[k].x + small.tint.x + local[k + 1u].y + params.inner.m[0].x
+                + small.m[1].y + f32(small.steps[k].x);
+        }
+        ",
+    );
+    assert_eq!(buffer_layouts(&module, StorageClass::Uniform), [true]);
+    assert_eq!(buffer_layouts(&module, StorageClass::PushConstant), [true]);
+    assert_eq!(buffer_layouts(&module, StorageClass::StorageBuffer), [true]);
+    assert_eq!(variable_layouts(&module, StorageClass::Function), [false]);
 }
