@@ -107,6 +107,7 @@ impl Writer {
             cached_constants: crate::FastHashMap::default(),
             global_variables: HandleVec::new(),
             std140_compat_uniform_types: crate::FastHashMap::default(),
+            explicit_layout_types: crate::FastHashSet::default(),
             fake_missing_bindings: options.fake_missing_bindings,
             binding_map: options.binding_map.clone(),
             saved_cached: CachedExpressions::default(),
@@ -207,6 +208,7 @@ impl Writer {
             cached_constants: take(&mut self.cached_constants).reclaim(),
             global_variables: take(&mut self.global_variables).reclaim(),
             std140_compat_uniform_types: take(&mut self.std140_compat_uniform_types).reclaim(),
+            explicit_layout_types: take(&mut self.explicit_layout_types).reclaim(),
             saved_cached: take(&mut self.saved_cached).reclaim(),
             temp_list: take(&mut self.temp_list).reclaim(),
             ray_query_functions: take(&mut self.ray_query_functions).reclaim(),
@@ -2323,7 +2325,9 @@ impl Writer {
             let id = self.id_gen.next();
             let instruction = match ty.inner {
                 crate::TypeInner::Array { base, size, stride } => {
-                    self.decorate(id, Decoration::ArrayStride, &[stride]);
+                    if self.explicit_layout_types.contains(&handle) {
+                        self.decorate(id, Decoration::ArrayStride, &[stride]);
+                    }
 
                     let type_id = self.get_handle_type_id(base);
                     match size.resolve(module.to_ctx())? {
@@ -2366,7 +2370,14 @@ impl Writer {
                             }
                             _ => (),
                         }
-                        self.decorate_struct_member(id, index, member, &module.types)?;
+                        let explicit_layout = self.explicit_layout_types.contains(&handle);
+                        self.decorate_struct_member(
+                            id,
+                            index,
+                            member,
+                            explicit_layout,
+                            &module.types,
+                        )?;
                         let member_id = self.get_handle_type_id(member.ty);
                         member_ids.push(member_id);
                     }
@@ -2612,6 +2623,7 @@ impl Writer {
                                                 std140_type_id,
                                                 next_index as usize,
                                                 member,
+                                                true,
                                                 &module.types,
                                             )?;
                                             self.get_handle_type_id(member.ty)
@@ -3663,7 +3675,13 @@ impl Writer {
                         binding: None,
                         offset: 0,
                     };
-                    self.decorate_struct_member(wrapper_type_id, 0, &member, &ir_module.types)?;
+                    self.decorate_struct_member(
+                        wrapper_type_id,
+                        0,
+                        &member,
+                        true,
+                        &ir_module.types,
+                    )?;
 
                     Instruction::type_struct(wrapper_type_id, &[inner_type_id])
                         .to_words(&mut self.logical_layout.declarations);
@@ -3729,7 +3747,45 @@ impl Writer {
         Ok(id)
     }
 
+    /// Fill [`Self::explicit_layout_types`] with every type reachable from a
+    /// global variable whose storage class requires explicit layout.
+    ///
+    /// A type that is shared between such a global and a `Function`,
+    /// `Private` or `Workgroup` variable keeps its decorations, since both
+    /// uses must name the same SPIR-V type.
+    fn collect_explicit_layout_types(&mut self, ir_module: &crate::Module) {
+        let mut stack: Vec<Handle<crate::Type>> = ir_module
+            .global_variables
+            .iter()
+            .filter(|&(_, var)| {
+                matches!(
+                    var.space,
+                    crate::AddressSpace::Uniform
+                        | crate::AddressSpace::Storage { .. }
+                        | crate::AddressSpace::Immediate
+                )
+            })
+            .map(|(_, var)| var.ty)
+            .collect();
+        while let Some(handle) = stack.pop() {
+            if !self.explicit_layout_types.insert(handle) {
+                continue;
+            }
+            match ir_module.types[handle].inner {
+                crate::TypeInner::Array { base, .. }
+                | crate::TypeInner::BindingArray { base, .. } => stack.push(base),
+                crate::TypeInner::Struct { ref members, .. } => {
+                    stack.extend(members.iter().map(|member| member.ty));
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Write the necessary decorations for a struct member.
+    ///
+    /// Layout decorations (`Offset`, `ColMajor`, `MatrixStride`) are only
+    /// emitted when `explicit_layout` is true.
     ///
     /// Emit decorations for the `index`'th member of the struct type
     /// designated by `struct_id`, described by `member`.
@@ -3738,16 +3794,19 @@ impl Writer {
         struct_id: Word,
         index: usize,
         member: &crate::StructMember,
+        explicit_layout: bool,
         arena: &UniqueArena<crate::Type>,
     ) -> Result<(), Error> {
         use spirv::Decoration;
 
-        self.annotations.push(Instruction::member_decorate(
-            struct_id,
-            index as u32,
-            Decoration::Offset,
-            &[member.offset],
-        ));
+        if explicit_layout {
+            self.annotations.push(Instruction::member_decorate(
+                struct_id,
+                index as u32,
+                Decoration::Offset,
+                &[member.offset],
+            ));
+        }
 
         if self.flags.contains(WriterFlags::DEBUG) {
             if let Some(ref name) = member.name {
@@ -3769,6 +3828,9 @@ impl Writer {
             scalar,
         } = *member_array_subty_inner
         {
+            if !explicit_layout {
+                return Ok(());
+            }
             let byte_stride = Alignment::from(rows) * scalar.width as u32;
             self.annotations.push(Instruction::member_decorate(
                 struct_id,
@@ -3920,6 +3982,8 @@ impl Writer {
                 ));
             }
         }
+
+        self.collect_explicit_layout_types(ir_module);
 
         // write all types
         for (handle, _) in ir_module.types.iter() {

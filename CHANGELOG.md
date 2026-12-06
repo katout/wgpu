@@ -42,6 +42,12 @@ Bottom level categories:
 
 ## Unreleased
 
+### Bug Fixes
+
+#### naga
+
+- The SPIR-V backend now emits explicit layout decorations (`Offset`, `ArrayStride`, `MatrixStride`) only on types reachable from `uniform`, `storage` and `immediate` variables. This fixes `VUID-StandaloneSpirv-None-10684` for types used only by `workgroup`, `private` and function-local variables. By @katout in [#XXXXX](https://github.com/gfx-rs/wgpu/pull/XXXXX).
+
 ## v31.0.1 (2026-12-04)
 
 ### Bug Fixes
