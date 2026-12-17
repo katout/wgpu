@@ -1296,14 +1296,29 @@ enum PendingPipeline {
 #[derive(Debug)]
 struct LazyRenderPipeline {
     cell: OnceCell<webgpu_sys::GpuRenderPipeline>,
-    device: webgpu_sys::GpuDevice,
-    desc: webgpu_sys::GpuRenderPipelineDescriptor,
+    /// The device and descriptor until `cell` is filled.
+    source: RefCell<Option<(webgpu_sys::GpuDevice, webgpu_sys::GpuRenderPipelineDescriptor)>>,
 }
 
 impl LazyRenderPipeline {
+    fn new(device: &webgpu_sys::GpuDevice, desc: webgpu_sys::GpuRenderPipelineDescriptor) -> Self {
+        Self {
+            cell: OnceCell::new(),
+            source: RefCell::new(Some((device.clone(), desc))),
+        }
+    }
+
     fn get_or_create(&self) -> &webgpu_sys::GpuRenderPipeline {
-        self.cell
-            .get_or_init(|| self.device.create_render_pipeline(&self.desc).unwrap())
+        self.cell.get_or_init(|| {
+            let (device, desc) = self.source.take().unwrap();
+            device.create_render_pipeline(&desc).unwrap()
+        })
+    }
+
+    fn fill(&self, pipeline: webgpu_sys::GpuRenderPipeline) {
+        if self.cell.set(pipeline).is_ok() {
+            self.source.take();
+        }
     }
 }
 
@@ -1311,14 +1326,29 @@ impl LazyRenderPipeline {
 #[derive(Debug)]
 struct LazyComputePipeline {
     cell: OnceCell<webgpu_sys::GpuComputePipeline>,
-    device: webgpu_sys::GpuDevice,
-    desc: webgpu_sys::GpuComputePipelineDescriptor,
+    /// The device and descriptor until `cell` is filled.
+    source: RefCell<Option<(webgpu_sys::GpuDevice, webgpu_sys::GpuComputePipelineDescriptor)>>,
 }
 
 impl LazyComputePipeline {
+    fn new(device: &webgpu_sys::GpuDevice, desc: webgpu_sys::GpuComputePipelineDescriptor) -> Self {
+        Self {
+            cell: OnceCell::new(),
+            source: RefCell::new(Some((device.clone(), desc))),
+        }
+    }
+
     fn get_or_create(&self) -> &webgpu_sys::GpuComputePipeline {
-        self.cell
-            .get_or_init(|| self.device.create_compute_pipeline(&self.desc))
+        self.cell.get_or_init(|| {
+            let (device, desc) = self.source.take().unwrap();
+            device.create_compute_pipeline(&desc)
+        })
+    }
+
+    fn fill(&self, pipeline: webgpu_sys::GpuComputePipeline) {
+        if self.cell.set(pipeline).is_ok() {
+            self.source.take();
+        }
     }
 }
 
@@ -1907,8 +1937,8 @@ impl WebDevice {
     /// `create_render_pipeline` / `create_compute_pipeline` issue the browser's async creation
     /// instead of compiling synchronously, so all of them compile in parallel. A pending pipeline
     /// is skipped by `set_pipeline` (commands drawn with it are invalid: draw the collecting frame
-    /// inside an error scope and throw it away) and is created synchronously when its bind group
-    /// layout is asked for. Errors of a pending creation are not reported where it was created.
+    /// inside an error scope and throw it away, and redo any work whose result was kept) and is
+    /// created synchronously when its bind group layout is asked for or a render bundle records it. Errors of a pending creation are not reported where it was created.
     pub(crate) fn set_pipeline_collect(&self, on: bool) -> bool {
         self.collect.on.replace(on)
     }
@@ -1924,13 +1954,13 @@ impl WebDevice {
                 match p {
                     PendingPipeline::Render(lazy, promise) => {
                         match wasm_bindgen_futures::JsFuture::from(promise).await {
-                            Ok(v) => drop(lazy.cell.set(v.unchecked_into())),
+                            Ok(v) => lazy.fill(v.unchecked_into()),
                             Err(_) => drop(lazy.get_or_create()),
                         }
                     }
                     PendingPipeline::Compute(lazy, promise) => {
                         match wasm_bindgen_futures::JsFuture::from(promise).await {
-                            Ok(v) => drop(lazy.cell.set(v.unchecked_into())),
+                            Ok(v) => lazy.fill(v.unchecked_into()),
                             Err(_) => drop(lazy.get_or_create()),
                         }
                     }
@@ -2477,13 +2507,13 @@ impl dispatch::DeviceInterface for WebDevice {
         let mapped_primitive = map_primitive_state(&desc.primitive);
         mapped_desc.set_primitive(&mapped_primitive);
 
-        let lazy = Rc::new(LazyRenderPipeline {
-            cell: OnceCell::new(),
-            device: self.inner.clone(),
-            desc: mapped_desc,
-        });
-        if self.collect.on.get() {
-            let promise = self.inner.create_render_pipeline_async(&lazy.desc);
+        let promise = self
+            .collect
+            .on
+            .get()
+            .then(|| self.inner.create_render_pipeline_async(&mapped_desc));
+        let lazy = Rc::new(LazyRenderPipeline::new(&self.inner, mapped_desc));
+        if let Some(promise) = promise {
             self.collect
                 .pending
                 .borrow_mut()
@@ -2531,13 +2561,13 @@ impl dispatch::DeviceInterface for WebDevice {
             mapped_desc.set_label(label);
         }
 
-        let lazy = Rc::new(LazyComputePipeline {
-            cell: OnceCell::new(),
-            device: self.inner.clone(),
-            desc: mapped_desc,
-        });
-        if self.collect.on.get() {
-            let promise = self.inner.create_compute_pipeline_async(&lazy.desc);
+        let promise = self
+            .collect
+            .on
+            .get()
+            .then(|| self.inner.create_compute_pipeline_async(&mapped_desc));
+        let lazy = Rc::new(LazyComputePipeline::new(&self.inner, mapped_desc));
+        if let Some(promise) = promise {
             self.collect
                 .pending
                 .borrow_mut()
