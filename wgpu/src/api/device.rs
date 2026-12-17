@@ -427,6 +427,28 @@ impl Device {
         self.inner.as_webgpu_opt().map(|wd| &wd.inner)
     }
 
+    /// WebGPU backend only: turns pipeline collection on or off and returns whether it was on.
+    /// While it is on, pipelines are created with the browser's async creation, so their shaders
+    /// compile in parallel; a pipeline still pending is skipped by `set_pipeline`, so a frame drawn
+    /// while collecting is invalid and must be drawn inside an error scope and thrown away. Errors
+    /// of a pending creation are not reported where it was created, so turn collection off around
+    /// creations whose errors are read from an error scope. Returns `false` on other backends.
+    #[cfg(webgpu)]
+    pub fn webgpu_set_pipeline_collect(&self, on: bool) -> bool {
+        self.inner
+            .as_webgpu_opt()
+            .is_some_and(|d| d.set_pipeline_collect(on))
+    }
+
+    /// WebGPU backend only: turns pipeline collection off and returns a promise that resolves once
+    /// every collected pipeline is ready to draw with. `None` on other backends.
+    #[cfg(webgpu)]
+    pub fn webgpu_finish_pipeline_collect(&self) -> Option<js_sys::Promise> {
+        self.inner
+            .as_webgpu_opt()
+            .map(|d| d.finish_pipeline_collect())
+    }
+
     /// Creates a new [`ExternalTexture`].
     #[must_use]
     pub fn create_external_texture(

@@ -1046,6 +1046,7 @@ fn future_request_device(
                     inner: device,
                     ident: crate::cmp::Identifier::create(),
                     error_scope_count: Rc::new(Cell::new(0)),
+                    collect: Rc::default(),
                 }
                 .into(),
                 WebQueue {
@@ -1272,6 +1273,53 @@ pub struct WebDevice {
     ident: crate::cmp::Identifier,
     /// Current number of error scopes that have been pushed on the device.
     error_scope_count: Rc<Cell<u32>>,
+    /// Pipeline collection (see [`WebDevice::set_pipeline_collect`]).
+    collect: Rc<PipelineCollect>,
+}
+
+/// Pipelines created while collecting: each one's async creation is in flight and its handle is
+/// filled by [`WebDevice::finish_pipeline_collect`].
+#[derive(Debug, Default)]
+struct PipelineCollect {
+    on: Cell<bool>,
+    pending: RefCell<Vec<PendingPipeline>>,
+}
+
+#[derive(Debug)]
+enum PendingPipeline {
+    Render(Rc<LazyRenderPipeline>, Promise),
+    Compute(Rc<LazyComputePipeline>, Promise),
+}
+
+/// A render pipeline handle that may still be pending: `cell` is empty until its async creation
+/// is collected, and a synchronous creation from `desc` fills it when it is needed first.
+#[derive(Debug)]
+struct LazyRenderPipeline {
+    cell: OnceCell<webgpu_sys::GpuRenderPipeline>,
+    device: webgpu_sys::GpuDevice,
+    desc: webgpu_sys::GpuRenderPipelineDescriptor,
+}
+
+impl LazyRenderPipeline {
+    fn get_or_create(&self) -> &webgpu_sys::GpuRenderPipeline {
+        self.cell
+            .get_or_init(|| self.device.create_render_pipeline(&self.desc).unwrap())
+    }
+}
+
+/// The compute counterpart of [`LazyRenderPipeline`].
+#[derive(Debug)]
+struct LazyComputePipeline {
+    cell: OnceCell<webgpu_sys::GpuComputePipeline>,
+    device: webgpu_sys::GpuDevice,
+    desc: webgpu_sys::GpuComputePipelineDescriptor,
+}
+
+impl LazyComputePipeline {
+    fn get_or_create(&self) -> &webgpu_sys::GpuComputePipeline {
+        self.cell
+            .get_or_init(|| self.device.create_compute_pipeline(&self.desc))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1429,14 +1477,14 @@ pub struct WebPipelineLayout {
 
 #[derive(Debug, Clone)]
 pub struct WebRenderPipeline {
-    pub(crate) inner: webgpu_sys::GpuRenderPipeline,
+    inner: Rc<LazyRenderPipeline>,
     /// Unique identifier for this RenderPipeline.
     ident: crate::cmp::Identifier,
 }
 
 #[derive(Debug, Clone)]
 pub struct WebComputePipeline {
-    pub(crate) inner: webgpu_sys::GpuComputePipeline,
+    inner: Rc<LazyComputePipeline>,
     /// Unique identifier for this ComputePipeline.
     ident: crate::cmp::Identifier,
 }
@@ -1855,6 +1903,44 @@ impl Drop for WebAdapter {
 }
 
 impl WebDevice {
+    /// Turns pipeline collection on or off and returns whether it was on. While it is on,
+    /// `create_render_pipeline` / `create_compute_pipeline` issue the browser's async creation
+    /// instead of compiling synchronously, so all of them compile in parallel. A pending pipeline
+    /// is skipped by `set_pipeline` (commands drawn with it are invalid: draw the collecting frame
+    /// inside an error scope and throw it away) and is created synchronously when its bind group
+    /// layout is asked for. Errors of a pending creation are not reported where it was created.
+    pub(crate) fn set_pipeline_collect(&self, on: bool) -> bool {
+        self.collect.on.replace(on)
+    }
+
+    /// Turns collection off and returns a promise that resolves once every pipeline collected so
+    /// far has its handle. A rejected async creation falls back to the synchronous creation, which
+    /// reports the error as an uncaptured error.
+    pub(crate) fn finish_pipeline_collect(&self) -> Promise {
+        self.collect.on.set(false);
+        let pending = core::mem::take(&mut *self.collect.pending.borrow_mut());
+        wasm_bindgen_futures::future_to_promise(async move {
+            for p in pending {
+                match p {
+                    PendingPipeline::Render(lazy, promise) => {
+                        match wasm_bindgen_futures::JsFuture::from(promise).await {
+                            Ok(v) => drop(lazy.cell.set(v.unchecked_into())),
+                            Err(_) => drop(lazy.get_or_create()),
+                        }
+                    }
+                    PendingPipeline::Compute(lazy, promise) => {
+                        match wasm_bindgen_futures::JsFuture::from(promise).await {
+                            Ok(v) => drop(lazy.cell.set(v.unchecked_into())),
+                            Err(_) => drop(lazy.get_or_create()),
+                        }
+                    }
+                }
+            }
+            Ok(JsValue::UNDEFINED)
+        })
+        .unchecked_into()
+    }
+
     /// Wrap a foreign `webgpu_sys::GpuTexture` (e.g. from a canvas `getCurrentTexture()`) as a
     /// dispatch-level `WebTexture` without calling `device.createTexture(...)`.
     ///
@@ -2391,10 +2477,23 @@ impl dispatch::DeviceInterface for WebDevice {
         let mapped_primitive = map_primitive_state(&desc.primitive);
         mapped_desc.set_primitive(&mapped_primitive);
 
-        let render_pipeline = self.inner.create_render_pipeline(&mapped_desc).unwrap();
+        let lazy = Rc::new(LazyRenderPipeline {
+            cell: OnceCell::new(),
+            device: self.inner.clone(),
+            desc: mapped_desc,
+        });
+        if self.collect.on.get() {
+            let promise = self.inner.create_render_pipeline_async(&lazy.desc);
+            self.collect
+                .pending
+                .borrow_mut()
+                .push(PendingPipeline::Render(lazy.clone(), promise.unchecked_into()));
+        } else {
+            lazy.get_or_create();
+        }
 
         WebRenderPipeline {
-            inner: render_pipeline,
+            inner: lazy,
             ident: crate::cmp::Identifier::create(),
         }
         .into()
@@ -2432,10 +2531,23 @@ impl dispatch::DeviceInterface for WebDevice {
             mapped_desc.set_label(label);
         }
 
-        let compute_pipeline = self.inner.create_compute_pipeline(&mapped_desc);
+        let lazy = Rc::new(LazyComputePipeline {
+            cell: OnceCell::new(),
+            device: self.inner.clone(),
+            desc: mapped_desc,
+        });
+        if self.collect.on.get() {
+            let promise = self.inner.create_compute_pipeline_async(&lazy.desc);
+            self.collect
+                .pending
+                .borrow_mut()
+                .push(PendingPipeline::Compute(lazy.clone(), promise.unchecked_into()));
+        } else {
+            lazy.get_or_create();
+        }
 
         WebComputePipeline {
-            inner: compute_pipeline,
+            inner: lazy,
             ident: crate::cmp::Identifier::create(),
         }
         .into()
@@ -3081,7 +3193,7 @@ impl Drop for WebPipelineLayout {
 
 impl dispatch::RenderPipelineInterface for WebRenderPipeline {
     fn get_bind_group_layout(&self, index: u32) -> dispatch::DispatchBindGroupLayout {
-        let bind_group_layout = self.inner.get_bind_group_layout(index);
+        let bind_group_layout = self.inner.get_or_create().get_bind_group_layout(index);
 
         WebBindGroupLayout {
             inner: bind_group_layout,
@@ -3098,7 +3210,7 @@ impl Drop for WebRenderPipeline {
 
 impl dispatch::ComputePipelineInterface for WebComputePipeline {
     fn get_bind_group_layout(&self, index: u32) -> dispatch::DispatchBindGroupLayout {
-        let bind_group_layout = self.inner.get_bind_group_layout(index);
+        let bind_group_layout = self.inner.get_or_create().get_bind_group_layout(index);
 
         WebBindGroupLayout {
             inner: bind_group_layout,
@@ -3470,8 +3582,10 @@ impl Drop for WebPipelineCache {
 
 impl dispatch::ComputePassInterface for WebComputePassEncoder {
     fn set_pipeline(&mut self, pipeline: &dispatch::DispatchComputePipeline) {
-        let pipeline = &pipeline.as_webgpu().inner;
-        self.inner.set_pipeline(pipeline);
+        // A pipeline still pending in a collection is skipped (the collecting frame is thrown away).
+        if let Some(pipeline) = pipeline.as_webgpu().inner.cell.get() {
+            self.inner.set_pipeline(pipeline);
+        }
     }
 
     fn set_bind_group(
@@ -3565,9 +3679,10 @@ impl Drop for WebComputePassEncoder {
 
 impl dispatch::RenderPassInterface for WebRenderPassEncoder {
     fn set_pipeline(&mut self, pipeline: &dispatch::DispatchRenderPipeline) {
-        let pipeline = &pipeline.as_webgpu().inner;
-
-        self.inner.set_pipeline(pipeline);
+        // A pipeline still pending in a collection is skipped (the collecting frame is thrown away).
+        if let Some(pipeline) = pipeline.as_webgpu().inner.cell.get() {
+            self.inner.set_pipeline(pipeline);
+        }
     }
 
     fn set_bind_group(
@@ -3857,8 +3972,7 @@ impl Drop for WebCommandBuffer {
 
 impl dispatch::RenderBundleEncoderInterface for WebRenderBundleEncoder {
     fn set_pipeline(&mut self, pipeline: &dispatch::DispatchRenderPipeline) {
-        let pipeline = &pipeline.as_webgpu().inner;
-        self.inner.set_pipeline(pipeline);
+        self.inner.set_pipeline(pipeline.as_webgpu().inner.get_or_create());
     }
 
     fn set_bind_group(
